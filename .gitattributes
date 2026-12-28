@@ -1,0 +1,12 @@
+# Batch files must keep CRLF so cmd.exe parses them correctly on any clone
+*.bat text eol=crlf
+
+# Python and docs normalise to LF
+*.py text eol=lf
+*.md text eol=lf
+.gitignore text eol=lf
+LICENSE text eol=lf
+
+# Binary
+*.png binary
+*.exe binary

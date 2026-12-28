@@ -1,0 +1,25 @@
+# 打包产物（源码仓库只保留源码，不提交 exe）
+dist/
+build/
+_build_temp/
+*.exe
+*.spec
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 本地测试与自检临时产物
+修复清单.md
+自测报告.md
+_pub/
+_publish/
+
+# 系统 / 编辑器杂项
+desktop.ini
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
