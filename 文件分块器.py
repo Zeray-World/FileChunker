@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -231,6 +233,26 @@ def original_file_ext(path: Path) -> str:
     return path.suffix
 
 
+def default_chunk_name(path: Path) -> str:
+    """界面默认名称：去掉完整原扩展名（含 .tar.gz / .7z.001），避免还原时拼两遍。"""
+    ext = original_file_ext(path)
+    name = path.name
+    if ext and name.lower().endswith(ext.lower()):
+        return name[:-len(ext)]
+    return path.stem
+
+
+def _snapshot_for_overwrite(src: Path):
+    """仅在输出块会覆盖源文件本身时使用：先复制到独立临时目录再读，退出自动清理。"""
+    @contextlib.contextmanager
+    def _ctx():
+        with tempfile.TemporaryDirectory(prefix="chunker_src_") as td:
+            snap = Path(td) / "source_snapshot.bin"
+            shutil.copyfile(src, snap)
+            yield snap
+    return _ctx()
+
+
 def validate_chunk_sizes(sizes: list[Optional[int]], total_bytes: int, edited: bool, unit_label_for_msg: str = "MB") -> tuple[bool, str]:
     """
     校验分块大小。
@@ -394,16 +416,8 @@ def _confirm_existing_target(target: Path, base_name: str, ext: str, args) -> Pa
         return target
     if ans is False:
         return _next_renamed_target(target.parent, base_name, ext)
-    if ans is None and sys.stdin is not None and sys.stdin.isatty():
-        print(msg)
-        choice = input("请输入 O(覆盖) / R(自动改名) / C(取消)，直接回车默认自动改名：").strip().upper()
-        if choice in ("O", "Y", "YES"):
-            return target
-        if choice in ("C", "N", "NO"):
-            return None
-        return _next_renamed_target(target.parent, base_name, ext)
-    # 既无图形界面又不是交互终端：绝不静默覆盖，自动改名保护旧文件
-    return _next_renamed_target(target.parent, base_name, ext)
+    # 点“取消”（或无法弹窗）时一律中止，绝不擅自改名继续写文件；改名须用 --rename / --yes 明确指定
+    return None
 
 
 def _next_renamed_target(parent: Path, base_name: str, ext: str) -> Path:
@@ -413,6 +427,17 @@ def _next_renamed_target(parent: Path, base_name: str, ext: str) -> Path:
         if not cand.exists():
             return cand
         idx += 1
+
+
+def _target_ext(filename: str) -> str:
+    lower = filename.lower()
+    for ce in (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".tar.lzma"):
+        if lower.endswith(ce):
+            return filename[-len(ce):]
+    m = re.search(r"\.(7z|zip|rar|tar)\.\d{3}$", lower)
+    if m:
+        return filename[m.start():]
+    return Path(filename).suffix
 
 
 def restore(base_dir: Path, args) -> int:
@@ -504,12 +529,17 @@ def restore(base_dir: Path, args) -> int:
         return _fail("\n".join(parts), args)
 
     # 3) 目标同名文件处理
-    base_name = manifest.get("base_name") or Path(target_filename).stem
-    ext = "".join(Path(target_filename).suffixes) or ""
+    ext = manifest.get("original_ext") or _target_ext(target_filename)
+    base_name = manifest.get("base_name")
+    if not base_name:
+        if ext and target_filename.lower().endswith(ext.lower()):
+            base_name = target_filename[:-len(ext)]
+        else:
+            base_name = Path(target_filename).stem
     target_path = _confirm_existing_target(base_dir / target_filename, base_name, ext, args)
     if target_path is None:
-        _info("已取消还原，未改动任何文件。", args)
-        return 0
+        print("[已取消] 已取消还原，未改动任何文件。")
+        return 1
 
     # 4) 先写入临时文件并再次核对整文件大小 + SHA-256，全部通过后原子替换
     tmp_path = base_dir / f".{target_filename}.merging.{os.getpid()}.tmp"
@@ -783,6 +813,11 @@ def perform_split(
     if not ok_name:
         raise ValueError(name_err)
 
+    # 兼容直接传 path.stem 的旧式默认名调用：demo.tar + .tar.gz → demo，避免拼成 demo.tar.tar.gz
+    original_ext = original_file_ext(src)
+    if name == src.stem and original_ext != src.suffix:
+        name = default_chunk_name(src)
+
     norm_suffix, suf_err = normalize_suffix(suffix)
     if not norm_suffix:
         raise ValueError(suf_err)
@@ -795,85 +830,96 @@ def perform_split(
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    if cleanup_stale_chunks:
-        # 仅清理与本次“名称+后缀”完全一致、但序号超出本次块数的旧分块，绝不碰其他文件
-        expected_names = {f"分块{i}-{name}{norm_suffix}" for i in range(1, len(sizes) + 1)}
-        prefix_pat = re.compile(r"^分块(\d+)-" + re.escape(name) + re.escape(norm_suffix) + r"$")
-        for existing in list(out.iterdir()):
-            if existing.is_file() and existing.name not in expected_names and prefix_pat.match(existing.name):
-                existing.unlink()
-
-    original_ext = original_file_ext(src)  # 如 .zip 或 .tar.gz；还原出 名称.原后缀
-    target_filename = f"{name}{original_ext}"
-    whole_hasher = hashlib.sha256()
-    chunk_entries = []
-    chunk_size_read = 4 * 1024 * 1024
-    total_written = 0
-    start_time = time.time()
-
-    # 使用单一共享读取流顺序写入，避免大文件频繁开关源文件与偏移误差
-    with open(src, "rb") as src_f:
-        for idx, chunk_bytes in enumerate(sizes, start=1):
-            fname = f"分块{idx}-{name}{norm_suffix}"
-            fpath = out / fname
-            part_hasher = hashlib.sha256()
-            part_written = 0
-            remaining = chunk_bytes
-            with open(fpath, "wb") as out_f:
-                while remaining > 0:
-                    to_read = min(remaining, chunk_size_read)
-                    buf = src_f.read(to_read)
-                    if not buf:
-                        raise IOError(f"源文件读取提前结束：已读 {total_written} 字节，预期 {total_bytes} 字节")
-                    out_f.write(buf)
-                    part_hasher.update(buf)
-                    whole_hasher.update(buf)
-                    part_written += len(buf)
-                    total_written += len(buf)
-                    remaining -= len(buf)
-            entry = {
-                "index": idx,
-                "filename": fname,
-                "size": part_written,
-                "sha256": part_hasher.hexdigest(),
-            }
-            chunk_entries.append(entry)
-            if progress_cb:
-                progress_cb(total_written / max(total_bytes, 1), f"正在写入 {fname}（{format_bytes_human(part_written)}）")
-
-    if total_written != total_bytes:
-        raise IOError(f"分块总字节数（{total_written}）与源文件大小（{total_bytes}）不一致，已中止。")
-
-    manifest = {
-        "format_version": 1,
-        "base_name": name,
-        "original_ext": original_ext,
-        "target_filename": target_filename,
-        "suffix": norm_suffix,
-        "total_bytes": total_bytes,
-        "whole_sha256": whole_hasher.hexdigest(),
-        "chunk_count": len(sizes),
-        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "chunks": chunk_entries,
+    src_key = os.path.normcase(str(src))
+    expected_names = {f"分块{i}-{name}{norm_suffix}" for i in range(1, len(sizes) + 1)}
+    # 源文件本身绝不作为“多余旧块”清理；若源文件正是本次要覆盖的某个分块名，则先快照再覆盖
+    target_keys = {
+        os.path.normcase(str((out / fname).resolve()))
+        for fname in expected_names
     }
+    read_src_ctx = _snapshot_for_overwrite(src) if src_key in target_keys else contextlib.nullcontext(src)
 
-    (out / MANIFEST_NAME).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    (out / RESTORE_PY_NAME).write_text(build_restore_py_content(manifest), encoding="utf-8", newline="\n")
-    build_restore_bat_file(out / RESTORE_BAT_NAME)
-    (out / RESTORE_README_NAME).write_text(
-        RESTORE_README_TEMPLATE.format(
-            folder_name=out.name,
-            bat_name=RESTORE_BAT_NAME,
-            py_name=RESTORE_PY_NAME,
-            target_filename=target_filename,
-            manifest_name=MANIFEST_NAME,
-        ),
-        encoding="utf-8",
-    )
+    with read_src_ctx as read_src:
+        if cleanup_stale_chunks:
+            # 仅清理与本次“名称+后缀”完全一致、但序号超出本次块数且非本次源文件的旧分块
+            prefix_pat = re.compile(r"^分块(\d+)-" + re.escape(name) + re.escape(norm_suffix) + r"$")
+            for existing in list(out.iterdir()):
+                if (existing.is_file()
+                        and os.path.normcase(str(existing.resolve())) != src_key
+                        and existing.name not in expected_names
+                        and prefix_pat.match(existing.name)):
+                    existing.unlink()
 
-    if progress_cb:
-        progress_cb(1.0, f"完成！耗时 {time.time() - start_time:.1f} 秒")
-    return out
+        target_filename = f"{name}{original_ext}"
+        whole_hasher = hashlib.sha256()
+        chunk_entries = []
+        chunk_size_read = 4 * 1024 * 1024
+        total_written = 0
+        start_time = time.time()
+
+        # 使用单一共享读取流顺序写入，避免大文件频繁开关源文件与偏移误差
+        with open(read_src, "rb") as src_f:
+            for idx, chunk_bytes in enumerate(sizes, start=1):
+                fname = f"分块{idx}-{name}{norm_suffix}"
+                fpath = out / fname
+                part_hasher = hashlib.sha256()
+                part_written = 0
+                remaining = chunk_bytes
+                with open(fpath, "wb") as out_f:
+                    while remaining > 0:
+                        to_read = min(remaining, chunk_size_read)
+                        buf = src_f.read(to_read)
+                        if not buf:
+                            raise IOError(f"源文件读取提前结束：已读 {total_written} 字节，预期 {total_bytes} 字节")
+                        out_f.write(buf)
+                        part_hasher.update(buf)
+                        whole_hasher.update(buf)
+                        part_written += len(buf)
+                        total_written += len(buf)
+                        remaining -= len(buf)
+                entry = {
+                    "index": idx,
+                    "filename": fname,
+                    "size": part_written,
+                    "sha256": part_hasher.hexdigest(),
+                }
+                chunk_entries.append(entry)
+                if progress_cb:
+                    progress_cb(total_written / max(total_bytes, 1), f"正在写入 {fname}（{format_bytes_human(part_written)}）")
+
+        if total_written != total_bytes:
+            raise IOError(f"分块总字节数（{total_written}）与源文件大小（{total_bytes}）不一致，已中止。")
+
+        manifest = {
+            "format_version": 1,
+            "base_name": name,
+            "original_ext": original_ext,
+            "target_filename": target_filename,
+            "suffix": norm_suffix,
+            "total_bytes": total_bytes,
+            "whole_sha256": whole_hasher.hexdigest(),
+            "chunk_count": len(sizes),
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "chunks": chunk_entries,
+        }
+
+        (out / MANIFEST_NAME).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out / RESTORE_PY_NAME).write_text(build_restore_py_content(manifest), encoding="utf-8", newline="\n")
+        build_restore_bat_file(out / RESTORE_BAT_NAME)
+        (out / RESTORE_README_NAME).write_text(
+            RESTORE_README_TEMPLATE.format(
+                folder_name=out.name,
+                bat_name=RESTORE_BAT_NAME,
+                py_name=RESTORE_PY_NAME,
+                target_filename=target_filename,
+                manifest_name=MANIFEST_NAME,
+            ),
+            encoding="utf-8",
+        )
+
+        if progress_cb:
+            progress_cb(1.0, f"完成！耗时 {time.time() - start_time:.1f} 秒")
+        return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1121,8 +1167,9 @@ def launch_gui() -> None:
 
             self.source_path = path.resolve()
             self.total_bytes = size
-            # 原名超过 10 字时如实填入原名并弹窗提示，让用户在输入框里改，不悄悄截断
-            self.name_var.set(path.stem)
+            # 默认名去掉完整原扩展名（demo.tar.gz → demo，a.7z.001 → a），超过 10 字时如实提示
+            default_name = default_chunk_name(path)
+            self.name_var.set(default_name)
             self.suffix_var.set(self.suffix_var.get() or DEFAULT_SUFFIX)
 
             self.file_info_label.configure(
@@ -1137,9 +1184,9 @@ def launch_gui() -> None:
             self.chunk_count_var.set(count)
             self._reset_average(keep_count=True)
 
-            # 如果原文件名超过 10 个字，按需求明确弹窗提示
-            ok, msg = validate_name(path.stem)
-            if not ok and len(path.stem) > MAX_NAME_LEN:
+            # 如果默认名超过长度上限，按需求明确弹窗提示
+            ok, msg = validate_name(default_name)
+            if not ok and len(default_name) > MAX_NAME_LEN:
                 self.name_entry.focus_set()
                 self.name_entry.selection_range(0, "end")
                 messagebox.showwarning(APP_TITLE, msg)
