@@ -687,11 +687,20 @@ try {
         $out = [System.IO.File]::Open($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write)
         $total = [long]0
         try {
+            # Stream with a fixed 4 MiB buffer instead of ReadAllBytes: a single byte[]
+            # cannot exceed ~2 GiB in .NET, which would fail for allowed 3 GiB chunks.
+            $buf = New-Object byte[] (4 * 1024 * 1024)
             foreach ($c in $ordered) {
-                $bytes = [System.IO.File]::ReadAllBytes((Join-Path $base ([string]$c.filename)))
-                $out.Write($bytes, 0, $bytes.Length)
-                $sha.TransformBlock($bytes, 0, $bytes.Length, $null, 0) | Out-Null
-                $total += $bytes.Length
+                $inStream = [System.IO.File]::Open((Join-Path $base ([string]$c.filename)), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read)
+                try {
+                    while ($true) {
+                        $n = $inStream.Read($buf, 0, $buf.Length)
+                        if ($n -le 0) { break }
+                        $out.Write($buf, 0, $n)
+                        $sha.TransformBlock($buf, 0, $n, $null, 0) | Out-Null
+                        $total += $n
+                    }
+                } finally { $inStream.Close() }
             }
             $sha.TransformFinalBlock([byte[]]@(), 0, 0) | Out-Null
         } finally { $out.Close() }
